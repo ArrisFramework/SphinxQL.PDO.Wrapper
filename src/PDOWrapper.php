@@ -4,6 +4,7 @@ namespace Arris\Toolkit\SphinxQL;
 
 use Closure;
 use PDO;
+use PDOStatement;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use function array_filter;
@@ -13,10 +14,15 @@ use function array_map;
 use function call_user_func_array;
 use function ceil;
 use function count;
+use function explode;
 use function implode;
 use function in_array;
 use function is_array;
 use function is_null;
+use function is_numeric;
+use function preg_match;
+use function sleep;
+use function trim;
 
 class PDOWrapper implements PDOWrapperInterface
 {
@@ -54,15 +60,21 @@ class PDOWrapper implements PDOWrapperInterface
     private $messenger;
 
     /**
-     * @param $mysql_connection
-     * @param $sphinx_connection
+     * @param PDO $mysql_connection
+     * @param PDO $sphinx_connection
      * @param array $options
      * @param LoggerInterface|null $logger
      */
-    public function __construct($mysql_connection, $sphinx_connection, array $options = [], LoggerInterface $logger = null)
+    public function __construct($mysql_connection, $sphinx_connection, array $options = [], ?LoggerInterface $logger = null)
     {
         $this->mysql_connection = $mysql_connection;
         $this->searchd_connection = $sphinx_connection;
+
+        // ManticoreSearch (SphinxQL) не поддерживает native prepared statements,
+        // поэтому для коннекта к searchd нужна эмуляция на стороне PDO.
+        if (!$this->searchd_connection->setAttribute(PDO::ATTR_EMULATE_PREPARES, true)) {
+            throw PDOWrapperException::create('Failed to enable PDO::ATTR_EMULATE_PREPARES for searchd connection');
+        }
 
         $this->logger = is_null($logger) ? new NullLogger() : $logger;
 
@@ -85,7 +97,8 @@ class PDOWrapper implements PDOWrapperInterface
     public function setOptions(array $options = []):array
     {
         // разворачиваем опции с установкой дефолтов
-        $this->options['chunk_length'] = self::setOption($options, 'chunk_length', 500);
+        $chunk_length = self::setOption($options, 'chunk_length', 500);
+        $this->options['chunk_length'] = is_numeric($chunk_length) ? (int)$chunk_length : 0;
 
         $this->options['log_rows_inside_chunk'] = self::setOption($options, 'log_rows_inside_chunk', true);
         $this->options['log_total_rows_found'] = self::setOption($options, 'log_total_rows_found', true);
@@ -95,7 +108,7 @@ class PDOWrapper implements PDOWrapperInterface
 
         $this->options['sleep_after_chunk'] = self::setOption($options, 'sleep_after_chunk', true);
 
-        $this->options['sleep_time'] = self::setOption($options, 'sleep_time', 1);
+        $this->options['sleep_time'] = (int)self::setOption($options, 'sleep_time', 1);
         if ($this->options['sleep_time'] == 0) {
             $this->options['sleep_after_chunk'] = false;
         }
@@ -138,30 +151,45 @@ class PDOWrapper implements PDOWrapperInterface
         $sphinx_connection = $this->searchd_connection;
 
         if (empty($searchd_index)) {
+            $this->logger->error('Requested update of undefined index');
             throw PDOWrapperException::create("Requested update of undefined index",[], 1);
         }
 
         if (empty($mysql_table)) {
+            $this->logger->error('Not defined source SQL table', ['index' => $searchd_index]);
             throw PDOWrapperException::create('Not defined source SQL table', [], 1);
         }
 
+        $this->logger->info('Rebuilding RT index {index} from {table}', [
+            'index' => $searchd_index,
+            'table' => $mysql_table,
+            'condition' => $condition,
+            'mva_columns_used' => $mva_columns_used,
+        ]);
+
         // проверяем, существует ли индекс
-        if (! self::RTIndexCheckExist($this->searchd_connection, $searchd_index)) {
+        if (! $this->RTIndexCheckExist($sphinx_connection, $searchd_index)) {
+            $this->logger->error('Index {index} not present', ['index' => $searchd_index]);
             throw PDOWrapperException::create("Index [{$searchd_index}] not present", [],1);
         }
 
-
         $chunk_size = $this->options['chunk_length'];
-        if (0 === $chunk_size) {
-            throw PDOWrapperException::create("Chunk size is ZERO");
+        if ($chunk_size <= 0) {
+            $this->logger->error('Invalid chunk_length option', ['chunk_length' => $chunk_size]);
+            throw PDOWrapperException::create("Chunk size must be a positive integer, got %s", [$chunk_size]);
         }
 
         // truncate
-        self::RTIndexTruncate($sphinx_connection, $searchd_index);
+        $this->RTIndexTruncate($sphinx_connection, $searchd_index);
 
         // get total count
-        $total_count = self::sqlGetRowsCount($mysql_connection, $mysql_table, $condition);
+        $total_count = $this->sqlGetRowsCount($mysql_connection, $mysql_table, $condition);
         $total_updated = 0;
+
+        $this->logger->info('RT index {index}: found {count} elements for rebuild', [
+            'index' => $searchd_index,
+            'count' => $total_count,
+        ]);
 
         if ($this->options['log_before_index']) {
             call_user_func_array($this->messenger, [ "<font color='yellow'>[{$searchd_index}]</font> index : ", false ]);
@@ -179,6 +207,12 @@ class PDOWrapper implements PDOWrapperInterface
         for ($i = 0; $i < ceil($total_count / $chunk_size); $i++) {
             $offset = $i * $chunk_size;
 
+            $this->logger->debug('RT index {index}: rebuilding chunk at offset {offset}, size {size}', [
+                'index' => $searchd_index,
+                'offset' => $offset,
+                'size' => $chunk_size,
+            ]);
+
             if ($this->options['log_before_chunk']) {
                 call_user_func_array($this->messenger, [
                     "Rebuilding elements from <font color='green'>{$offset}</font>, <font color='yellow'>{$chunk_size}</font> count... ",
@@ -190,11 +224,16 @@ class PDOWrapper implements PDOWrapperInterface
             $query_chunk_data.= $condition != '' ? " WHERE {$condition} " : '';
             $query_chunk_data.= "ORDER BY id DESC LIMIT {$offset}, {$chunk_size} ";
 
-            $sth = $mysql_connection->query($query_chunk_data);
+            $sth = $this->runQuery($mysql_connection, $query_chunk_data);
 
             // iterate inside chunk
-            while ($item = $sth->fetch()) {
+            while ($item = $sth->fetch(PDO::FETCH_ASSOC)) {
                 if ($this->options['log_rows_inside_chunk']) {
+                    $this->logger->debug('{table}: processing row {id}', [
+                        'table' => $mysql_table,
+                        'id' => $item['id'] ?? null,
+                    ]);
+
                     call_user_func_array($this->messenger, [
                         "{$mysql_table}: {$item['id']}"
                     ]);
@@ -214,6 +253,12 @@ class PDOWrapper implements PDOWrapperInterface
             } // while
 
             $breakline_after_chunk = !$this->options['sleep_after_chunk'];
+
+            $this->logger->debug('RT index {index}: chunk at offset {offset} finished, total updated {updated}', [
+                'index' => $searchd_index,
+                'offset' => $offset,
+                'updated' => $total_updated,
+            ]);
 
             if ($this->options['log_after_chunk']) {
                 call_user_func_array($this->messenger, [
@@ -238,6 +283,12 @@ class PDOWrapper implements PDOWrapperInterface
                 ]);
             }
         } // for
+
+        $this->logger->info('RT index {index} rebuilt: {updated} elements updated', [
+            'index' => $searchd_index,
+            'updated' => $total_updated,
+        ]);
+
         if ($this->options['log_after_index']) {
             call_user_func_array($this->messenger, [
                 "Total updated <strong>{$total_updated}</strong> elements for <font color='yellow'>{$searchd_index}</font> RT-index. <br>"
@@ -249,19 +300,52 @@ class PDOWrapper implements PDOWrapperInterface
 
     /**
      * Проверяет наличие индекса в системе
-     * (похоже, не используется?)
      *
      * @param string $index
      * @return bool
      */
     public function checkIndexExist(string $index):bool
     {
-        $index_definition = $this->searchd_connection->query("SHOW TABLES LIKE '{$index}' ")->fetchAll();
+        $index_definition = $this->runQuery($this->searchd_connection, "SHOW TABLES LIKE '{$index}' ")->fetchAll();
 
         return count($index_definition) > 0;
     }
 
-    /* ==== PRIVATE STATIC METHODS ==== */
+    /* ==== PRIVATE METHODS ==== */
+
+    /**
+     * Выполняет запрос и гарантирует возврат PDOStatement.
+     *
+     * @param PDO $connection
+     * @param string $sql
+     * @return PDOStatement
+     */
+    private function runQuery(PDO $connection, string $sql): PDOStatement
+    {
+        try {
+            $statement = $connection->query($sql);
+        } catch (\PDOException $e) {
+            $this->logger->error('PDO query failed: {message}', [
+                'message' => $e->getMessage(),
+                'query' => $sql,
+                'exception' => $e,
+            ]);
+            throw $e;
+        }
+
+        if ($statement === false) {
+            $error_info = $connection->errorInfo();
+            $error_message = $error_info[2] ?? 'Unknown PDO error';
+
+            $this->logger->error('PDO query failed: {message}', [
+                'message' => $error_message,
+                'query' => $sql,
+            ]);
+            throw PDOWrapperException::create('PDO query failed: %s', [$error_message]);
+        }
+
+        return $statement;
+    }
 
     /**
      * Применять как:
@@ -289,7 +373,9 @@ class PDOWrapper implements PDOWrapperInterface
         $query .= " ) VALUES ( ";
 
         $query .= implode(', ', array_map(function ($i) use ($mva_attributes, $dataset){
-            return in_array($i, $mva_attributes) ? "({$dataset[$i]})" : ":{$i}";
+            return in_array($i, $mva_attributes)
+                ? "(" . self::normalizeMvaValue($dataset[$i], $i) . ")"
+                : ":{$i}";
         }, $dataset_keys));
 
         $query .= " ) ";
@@ -302,6 +388,50 @@ class PDOWrapper implements PDOWrapperInterface
             $query, $new_dataset
         ];
     } // BuildReplaceQueryMVA
+
+    /**
+     * Приводит MVA-значение к виду "1,2,3" для SphinxQL.
+     *
+     * @param mixed $value
+     * @param string $attribute
+     * @return string
+     */
+    private static function normalizeMvaValue($value, string $attribute): string
+    {
+        if (is_array($value)) {
+            $parts = $value;
+        } elseif (is_int($value)) {
+            $parts = [$value];
+        } elseif (is_string($value)) {
+            $parts = explode(',', $value);
+        } else {
+            throw PDOWrapperException::create("Invalid MVA value for attribute [%s]: expected array, integer or comma-separated string", [$attribute]);
+        }
+
+        $normalized = [];
+        foreach ($parts as $part) {
+            if (is_int($part)) {
+                $part = (string)$part;
+            }
+
+            if (!is_string($part)) {
+                throw PDOWrapperException::create("Invalid MVA value for attribute [%s]: only integers are allowed", [$attribute]);
+            }
+
+            $part = trim($part);
+            if ($part === '' || preg_match('/^\d+$/', $part) !== 1) {
+                throw PDOWrapperException::create("Invalid MVA value [%s] for attribute [%s]: only non-negative integers are allowed", [$part, $attribute]);
+            }
+
+            $normalized[] = (int)$part;
+        }
+
+        if (count($normalized) === 0) {
+            throw PDOWrapperException::create("Invalid MVA value for attribute [%s]: value is empty", [$attribute]);
+        }
+
+        return implode(',', $normalized);
+    }
 
     /**
      * @param string $table
@@ -332,55 +462,47 @@ class PDOWrapper implements PDOWrapperInterface
     /**
      *
      * @param array $options
-     * @param null $key
-     * @param null $default_value
-     * @return mixed|null
+     * @param string $key
+     * @param mixed $default_value
+     * @return mixed
      */
-    private static function setOption(array $options = [], $key = null, $default_value = null)
+    private static function setOption(array $options, string $key, $default_value = null)
     {
-        if (!is_array($options)) {
-            return $default_value;
-        }
-
-        if (is_null($key)) {
-            return $default_value;
-        }
-
         return array_key_exists($key, $options) ? $options[ $key ] : $default_value;
     }
 
-    private static function RTIndexCheckExist($connection, string $index)
+    private function RTIndexCheckExist($connection, string $index)
     {
         if (empty($index)) {
             return 0;
         }
 
-        $index_definition = $connection->query("SHOW TABLES LIKE '{$index}' ")->fetchAll();
+        $index_definition = $this->runQuery($connection, "SHOW TABLES LIKE '{$index}' ")->fetchAll();
 
         return count($index_definition) > 0;
     }
 
     /**
-     * @param $connection
-     * @param $index
+     * @param PDO $connection
+     * @param string $index
      * @param bool $reconfigure
      * @return void
      */
-    private static function RTIndexTruncate($connection, $index, bool $reconfigure = true): void
+    private function RTIndexTruncate(PDO $connection, string $index, bool $reconfigure = true): void
     {
         $with = $reconfigure ? 'WITH RECONFIGURE' : '';
-        (bool)$connection->query("TRUNCATE RTINDEX {$index} {$with}");
+        $this->runQuery($connection, "TRUNCATE RTINDEX {$index} {$with}");
     }
 
     /**
      * Список элементов в таблице по условию
      *
-     * @param $pdo
+     * @param PDO $pdo
      * @param string $table
      * @param string $condition
      * @return int
      */
-    private static function sqlGetRowsCount($pdo, string $table = '', string $condition = ''): int
+    private function sqlGetRowsCount(PDO $pdo, string $table = '', string $condition = ''): int
     {
         if (empty($table)) {
             return 0;
@@ -391,7 +513,7 @@ class PDOWrapper implements PDOWrapperInterface
             $query .= " WHERE {$condition}";
         }
 
-        return $pdo->query($query)->fetchColumn() ?? 0;
+        return (int)($this->runQuery($pdo, $query)->fetchColumn() ?? 0);
     }
 }
 
